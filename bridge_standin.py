@@ -1,16 +1,27 @@
 """Stand-in for an ATEM Streaming Bridge: accepts a Web Presenter's SRT stream
-and sends it tally that we choose. No bridge or ATEM needed. Video is discarded.
+and sends it our own tally and camera control. No bridge or ATEM needed. Video
+is discarded.
 
-  python bridge_standin.py              control tally by typing
-  python bridge_standin.py --pattern    loop through a test pattern
+  python bridge_standin.py              control by typing
+  python bridge_standin.py --pattern    loop a tally pattern on one input
+  python bridge_standin.py --demo       tally, iris and gain on all cameras, twice
 
-Set the Web Presenter to "Custom URL H.264", srt://<this PC>:1935. Then type:
-  1 program | 1 preview | 1 both | 1 off | off (all inputs) | quit
+Set the Web Presenter to "Custom URL H.264", srt://<this PC>:1935. Then type a
+camera number (1-20) or "all", and a command:
+  1 program | 1 preview | 1 both | 1 off     tally
+  1 iris 5.6                                 f-number, 1.0 to 64
+  1 gain 6                                   dB, -12 to 36
+  1 record | 1 stop                          recording on the camera
+"all" ignores camera IDs. "off" clears all tally. "quit" stops.
 """
-import argparse, collections, os, queue, select, socket, struct, sys, threading, time
+import argparse, collections, math, os, queue, select, socket, struct, sys, threading, time
 
 STATES = {'off': 0, 'program': 1, 'preview': 2, 'both': 3}
 PATTERN = [('off', 4), ('program', 4), ('preview', 4)] + [('off', .5), ('program', .5)] * 3
+FLASH = [('all off', .5), ('all program', .5)] * 3
+DEMO = [('off', 20)] + ([('all program', 5), ('all preview', 5), ('all off', 3),
+                         ('all iris 1.2', 5), ('all iris 22', 6), ('all iris 1.2', 6),
+                         ('all gain 12', 6), ('all gain 0', 6)] + FLASH + [('all off', 3)]) * 2
 BMOS = bytes.fromhex('424d4f53 01000100 0d000000 e2000000')   # sent by a real bridge
 PSI = [bytes.fromhex(h).ljust(188, b'\xff') for h in (
     '47400010 0000b00d0001c300000001f000b41fd490',
@@ -20,11 +31,63 @@ SEQ = 0x7fffffff
 
 
 def tally_bytes(inputs):
-    """{input number: 0..3} -> the 11-byte DID 51 / SDID 52 payload."""
+    """{input number: 0..3} -> the 11-byte DID 51 / SDID 52 payload.
+
+    Input 0 is the monitor tally in byte 0, which has no camera ID.
+    """
     d = bytearray(11)
+    d[0] = inputs.get(0, 0)
     for n, v in inputs.items():
-        d[1 + (n - 1) // 2] |= v << (4 if n % 2 == 0 else 0)
+        if n:
+            d[1 + (n - 1) // 2] |= v << (4 if n % 2 == 0 else 0)
     return bytes(d)
+
+
+def camera_command(camera, name, value=0):
+    """DID 51 / SDID 53 payload for one command. Camera 255 is all cameras."""
+    if name == 'record':                        # exactly as a real bridge sends it
+        return bytes([camera, 5, 0, 0xff, 10, 1, 1, 0, value])
+    if name == 'iris':                          # f-number -> aperture value, 5.11 fixed point
+        body = bytes([0, 2, 128, 0]) + struct.pack('<h', round(2 * math.log2(value) * 2048))
+    else:
+        body = bytes([1, 13, 1, 0]) + struct.pack('b', round(value))
+    return (bytes([camera, len(body), 0, 0]) + body).ljust(12, b'\0')
+
+
+class Controls:
+    """Current tally and camera settings, changed by text commands."""
+    def __init__(self):
+        self.inputs, self.settings, self.pending = {}, {}, []
+
+    def apply(self, text):
+        """Return a description of what changed, or None if not understood."""
+        w = text.split()
+        if w == ['off']:
+            self.inputs.clear()
+            return 'tally ' + tally_bytes(self.inputs).hex(' ')
+        if len(w) < 2 or not (w[0] == 'all' or w[0].isdigit() and 1 <= int(w[0]) <= 20):
+            return None
+        n = 0 if w[0] == 'all' else int(w[0])
+        cam = n or 255
+        if len(w) == 2 and w[1] in STATES:
+            self.inputs[n] = STATES[w[1]]
+            return 'tally ' + tally_bytes(self.inputs).hex(' ')
+        if len(w) == 2 and w[1] in ('record', 'stop'):
+            msg = camera_command(cam, 'record', 2 if w[1] == 'record' else 0)
+        elif len(w) == 3 and w[1] in ('iris', 'gain'):
+            try:
+                v = float(w[2])
+            except ValueError:
+                return None
+            lo, hi = (1, 64) if w[1] == 'iris' else (-12, 36)
+            if not lo <= v <= hi:
+                return None
+            msg = camera_command(cam, w[1], v)
+            self.settings[cam, w[1]] = msg      # repeated, as a real bridge does
+        else:
+            return None
+        self.pending.append(msg)
+        return 'camera ' + msg.hex(' ')
 
 
 def anc_ts(line, did, sdid, data, cc):
@@ -195,35 +258,32 @@ class Bridge:
 
 
 def run(a):
-    br, inputs, lines = Bridge(a.listen, a.port, not a.no_bmos), {}, queue.Queue()
+    br, ctl, lines = Bridge(a.listen, a.port, not a.no_bmos), Controls(), queue.Queue()
+    steps = DEMO if a.demo else [(f'{a.input} {x}', t) for x, t in PATTERN] if a.pattern else []
     threading.Thread(target=lambda: [lines.put(x.strip().lower()) for x in sys.stdin], daemon=True).start()
     print(f'Waiting for an encoder at srt://{a.listen}:{a.port}', flush=True)
     start = time.time()
     current, step, step_end = None, -1, 0
     cc, psi_cc, frame, last = 0, 0, 0, (0, 0)
-    next_ack = next_frame = next_stat = 0
+    next_ack = next_frame = next_stat = next_refresh = 0
     try:
         while True:
             br.poll(.002)
             now, s = time.time(), br.session
             while not lines.empty():
-                w = lines.get().split()
-                if w == ['quit']:
+                text = lines.get()
+                if text == 'quit':
                     return
-                if w == ['off']:
-                    inputs.clear()
-                elif len(w) == 2 and w[0].isdigit() and 1 <= int(w[0]) <= 20 and w[1] in STATES:
-                    inputs[int(w[0])] = STATES[w[1]]
-                elif w:
-                    print('Try: 1 program | 1 preview | 1 both | 1 off | off | quit', flush=True)
-                    continue
-                print('tally', tally_bytes(inputs).hex(' '), flush=True)
+                if text:
+                    print(ctl.apply(text) or 'Try: 1 program | all preview | 1 iris 5.6 | all gain 6 | '
+                          '1 record | 1 stop | off | quit', flush=True)
             if not s:
                 continue
             if s is not current:
                 current, step, step_end = s, -1, 0
                 cc = psi_cc = frame = 0
                 last, next_ack, next_frame, next_stat = (0, 0), now, now, now + 1
+                next_refresh = now + 5
             if now - s.seen > 5:
                 print('Encoder went silent', flush=True)
                 br.session = None
@@ -231,18 +291,25 @@ def run(a):
             if now >= next_ack:
                 next_ack = now + .01
                 s.ack()
-            if a.pattern and now >= step_end:
-                step = (step + 1) % len(PATTERN)
-                name, hold = PATTERN[step]
+            if steps and now >= step_end and not (a.demo and step == len(steps) - 1):
+                step = (step + 1) % len(steps)
+                text, hold = steps[step]
                 step_end = now + hold
-                inputs[a.input] = STATES[name]
-                print(f'{now - start:7.2f} input {a.input} {name}', flush=True)
+                print(f'{now - start:7.2f} {text:14} {ctl.apply(text)}', flush=True)
+                if a.demo and step == len(steps) - 1:
+                    print('DEMO FINISHED', flush=True)
+            if now >= next_refresh:
+                next_refresh = now + 5
+                ctl.pending += ctl.settings.values()
+            while ctl.pending:
+                s.data(anc_ts(16, 0x51, 0x53, ctl.pending.pop(0), cc))
+                cc = (cc + 1) & 15
             if now >= next_frame:
                 next_frame = max(next_frame + 1 / a.fps, now - .1)
                 if frame % round(a.fps) == 0:
                     s.data(b''.join(x[:3] + bytes([0x10 | psi_cc]) + x[4:] for x in PSI))
                     psi_cc = (psi_cc + 1) & 15
-                s.data(anc_ts(15, 0x51, 0x52, tally_bytes(inputs), cc))
+                s.data(anc_ts(15, 0x51, 0x52, tally_bytes(ctl.inputs), cc))
                 cc, frame = (cc + 1) & 15, frame + 1
             if now >= next_stat:
                 if s.packets:
@@ -263,5 +330,6 @@ if __name__ == '__main__':
     ap.add_argument('--fps', type=float, default=60000 / 1001)
     ap.add_argument('--input', type=int, default=1, choices=range(1, 21), metavar='1-20', help='input used by --pattern')
     ap.add_argument('--pattern', action='store_true')
+    ap.add_argument('--demo', action='store_true')
     ap.add_argument('--no-bmos', action='store_true', help='leave the 0xBD01 extension out of the handshake reply')
     run(ap.parse_args())

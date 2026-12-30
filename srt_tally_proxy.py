@@ -78,7 +78,7 @@ class Ancillary:
 CAMERA = {(0, 0): 'focus', (0, 2): 'iris (AV)', (0, 3): 'iris normalised', (0, 5): 'auto iris',
           (1, 1): 'gain (legacy)', (1, 2): 'white balance K, tint', (1, 5): 'exposure us',
           (1, 8): 'sharpening', (1, 11): 'shutter angle', (1, 12): 'shutter speed',
-          (1, 13): 'gain dB', (1, 14): 'ISO', (1, 16): 'ND filter', (4, 4): 'colour bars',
+          (1, 13): 'gain dB', (1, 14): 'ISO', (1, 16): 'ND filter', (4, 4): 'colour bars', (10, 1): 'transport mode',
           (8, 0): 'lift', (8, 1): 'gamma', (8, 2): 'gain wheel', (8, 3): 'offset',
           (8, 4): 'contrast', (8, 5): 'luma mix', (8, 6): 'hue/saturation'}
 
@@ -103,12 +103,13 @@ def camera(data):
 
 
 def tally(data):
-    """Decode DID 51 / SDID 52: byte 0 is reserved, then 4 bits per input."""
-    out = {}
+    """Decode DID 51 / SDID 52: byte 0 is monitor tally, then 4 bits per input."""
+    names = {1: 'PROGRAM', 2: 'preview', 3: 'PROGRAM+preview'}
+    out = {'monitor': names[data[0] & 3]} if data and data[0] & 3 else {}
     for i, b in enumerate(data[1:]):
         for n, v in ((2 * i + 1, b & 3), (2 * i + 2, b >> 4 & 3)):
             if v:
-                out[n] = {1: 'PROGRAM', 2: 'preview', 3: 'PROGRAM+preview'}[v]
+                out[n] = names[v]
     return out
 
 
