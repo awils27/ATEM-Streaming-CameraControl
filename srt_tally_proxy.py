@@ -154,6 +154,76 @@ def udp_socket(addr):
     return s
 
 
+class VideoFilter:
+    """Decide how much of each outgoing data packet to record.
+
+    Everything is kept for the first seconds. After that, packets holding only
+    the busiest MPEG-TS PID (the video) are cut to their headers, so any other
+    data sent alongside the video is still recorded in full.
+    """
+    def __init__(self, seconds=3):
+        self.pids, self.seconds, self.start, self.video = collections.Counter(), seconds, None, None
+
+    def snap(self, t, p):
+        found = {(p[i + 1] & 0x1f) << 8 | p[i + 2] for i in range(16, len(p) - 187, 188) if p[i] == 0x47}
+        self.pids.update((p[i + 1] & 0x1f) << 8 | p[i + 2] for i in range(16, len(p) - 187, 188))
+        self.start = self.start or t
+        if t - self.start < self.seconds:
+            return None
+        if self.video is None:
+            self.video = {self.pids.most_common(1)[0][0]} if self.pids else set()
+        return 16 if found <= self.video else None
+
+
+def tcp_relay(a, port, base):
+    """Forward one TCP port to the bridge, logging and saving what is sent."""
+    srv = socket.socket()
+    try:
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        srv.bind((a.listen, port))
+        srv.listen()
+    except OSError as e:
+        print(f'TCP {port} not watched: {e.strerror}', flush=True)
+        return
+    print(f'Watching TCP {port}', flush=True)
+
+    def copy(src, dst, path):
+        total = 0
+        try:
+            while data := src.recv(65536):
+                if total < 1 << 20:
+                    with open(path, 'ab') as f:
+                        f.write(data)
+                total += len(data)
+                dst.sendall(data)
+        except OSError:
+            pass
+        for s in (src, dst):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        print(f'TCP {port}: {total} bytes, saved {os.path.basename(path)}', flush=True)
+
+    def serve():
+        n = 0
+        while True:
+            c, addr = srv.accept()
+            n += 1
+            print(f'TCP {port} CONNECTION from {addr[0]}:{addr[1]}', flush=True)
+            try:
+                u = socket.create_connection((a.bridge, port), 5)
+                u.settimeout(None)
+            except OSError as e:
+                print(f'TCP {port}: bridge refused: {e}', flush=True)
+                c.close()
+                continue
+            for x, y, w in ((c, u, 'to-bridge'), (u, c, 'from-bridge')):
+                threading.Thread(target=copy, args=(x, y, f'{base}.tcp{port}-{n}-{w}.bin'), daemon=True).start()
+    threading.Thread(target=serve, daemon=True).start()
+
+
 def relay(a):
     bridge, listen = (a.bridge, a.port), (a.listen, a.listen_port)
     front = udp_socket(listen)
@@ -168,6 +238,9 @@ def relay(a):
     threading.Thread(target=reader, daemon=True).start()
     print(f'Relaying {listen[0]}:{listen[1]} -> {bridge[0]}:{bridge[1]}\nRecording {base}.pcap', flush=True)
 
+    for port in a.tcp:
+        tcp_relay(a, port, base)
+    filt = VideoFilter()
     up, back = {}, {}      # client -> socket, socket -> client
     seen, count = {}, collections.Counter()
     start = last = time.time()
@@ -201,9 +274,8 @@ def relay(a):
                         out.sendto(data, dst)
                     except (BlockingIOError, ConnectionResetError):
                         count['send_failed'] += 1
-                    # Outgoing video is huge and not of interest: keep headers only.
                     video = fwd and data and not data[0] & 0x80
-                    cap.write(t, client if fwd else bridge, bridge if fwd else client, data, 16 if video else None)
+                    cap.write(t, client if fwd else bridge, bridge if fwd else client, data, filt.snap(t, data) if video else None)
                     q = parse(data)
                     count[('>' if fwd else '<') + (q['kind'] if q else 'non-srt')] += 1
             while not lines.empty():
@@ -231,6 +303,7 @@ def relay(a):
         marks.close()
         for s in (front, *back):
             s.close()
+        print('PIDs to bridge:', {hex(k): v for k, v in filt.pids.items()})
         print('Stopped.', dict(count), '\nSaved', base + '.pcap', flush=True)
 
 
@@ -302,6 +375,7 @@ if __name__ == '__main__':
     r.add_argument('--source', default='0.0.0.0', help='local address used towards the bridge')
     r.add_argument('--out', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'captures'))
     r.add_argument('--seconds', type=float, default=0, help='stop automatically')
+    r.add_argument('--tcp', type=int, nargs='*', default=[], metavar='PORT', help='also relay and record these TCP ports')
     r.set_defaults(fn=relay)
     r = sub.add_parser('report')
     r.add_argument('file')

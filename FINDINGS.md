@@ -1,6 +1,6 @@
 # ATEM Streaming Bridge: tally and camera control findings
 
-Tested 29 December 2026 on an isolated network.
+Tested 29 and 30 December 2026 on an isolated network.
 
 ## Summary
 
@@ -9,6 +9,8 @@ The ATEM Streaming Bridge reads tally and camera control from the SDI signal on 
 **An ATEM Mini Pro also works, through the bridge's HDMI output.** In that case the camera's ID is ignored.
 
 **Tally, iris and gain can be controlled without a bridge or ATEM.** A Web Presenter streaming to [bridge_standin.py](bridge_standin.py) on a PC accepted messages made by that script, and the camera responded to all three.
+
+**An ATEM Mini Pro streaming to the bridge also receives tally and camera control**, without asking for either in any way we could see, but it does not pass them on to its cameras.
 
 ## Status
 
@@ -27,11 +29,11 @@ The ATEM Streaming Bridge reads tally and camera control from the SDI signal on 
 | Blackmagic Web Presenter HD | 192.168.0.31 | 4.2.3 |
 | ATEM Streaming Bridge | 192.168.0.32 | 9.7.1 |
 | PC running the scripts | 192.168.0.18 | n/a |
-| ATEM 2 M/E HD | n/a | not recorded |
-| ATEM Mini Pro (HDMI test only) | n/a | not recorded |
+| ATEM 2 M/E Constellation HD, called "ATEM 2 M/E HD" below | 192.168.0.33 | not recorded |
+| ATEM Mini Pro | 192.168.0.28 | 10.3 |
 | Blackmagic Micro Studio Camera 4K G2 | n/a | not recorded |
 
-Video was 1080p59.94 at about 20 Mb/s, using the "HyperDeck Low" quality level.
+In the Web Presenter tests, video was 1080p59.94 at about 20 Mb/s, using the "HyperDeck Low" quality level.
 
 ```
 Video:  camera -> Web Presenter -> SRT -> Bridge -> ATEM
@@ -48,7 +50,7 @@ The PC could not see traffic between the two devices, so [srt_tally_proxy.py](sr
 
 The camera's tally light kept working through the relay, so the Web Presenter does not need its built-in "ATEM Streaming Bridge" platform selected to receive tally.
 
-The four captures behind these findings are in the `captures` folder:
+The five captures behind these findings are in the `captures` folder:
 
 | File | Contents |
 |---|---|
@@ -56,6 +58,7 @@ The four captures behind these findings are in the `captures` folder:
 | `tally-20261229-171308.pcap` | Iris and gain on camera 1, then iris on camera 2 |
 | `tally-20261230-120314.pcap` | ATEM Mini Pro tally over HDMI, input 2 |
 | `tally-20261230-121112.pcap` | ATEM Mini Pro recording start and stop, and iris |
+| `tally-20261230-123418.pcap` | ATEM Mini Pro streaming to the bridge, with tally from the ATEM 2 M/E HD |
 
 ## Protocol
 
@@ -63,7 +66,7 @@ The four captures behind these findings are in the `captures` folder:
 
 - SRT over UDP port 1935. The Web Presenter opens the connection and the bridge replies on it.
 - SRT handshake version 5. The cipher field was 0 and every data packet in both directions was marked unencrypted.
-- Both devices include an undocumented handshake extension, type `0xBD01` (24 bytes from the Web Presenter, 16 bytes from the bridge). Its purpose is unknown, but **tally works without it** (see [Generating tally and camera control without a bridge](#generating-tally-and-camera-control-without-a-bridge)). The bridge's reply was identical in both captures:
+- Both devices include an undocumented handshake extension, type `0xBD01` (24 bytes from the Web Presenter, 16 bytes from the bridge). It looks like a feature list (see [The 0xBD01 extension looks like a feature list](#the-0xbd01-extension-looks-like-a-feature-list)), but **tally works without it** (see [Generating tally and camera control without a bridge](#generating-tally-and-camera-control-without-a-bridge)). The bridge's reply to the Web Presenter was the same in every capture:
 
 ```
 42 4D 4F 53  01 00 01 00  0D 00 00 00  E2 00 00 00     ("BMOS" ...)
@@ -196,7 +199,8 @@ The operator confirmed changing camera 2 after camera 1, so commands for other c
 
 - **Every camera is forwarded.** The bridge sends settings for cameras 1 to 20, so the camera must pick out its own by ATEM camera ID.
 - **Settings are refreshed.** The current value of 14 settings per camera is repeated about every 5.2 seconds. This includes gain, white balance, exposure, sharpening, colour bars and colour correction.
-- **Iris is not refreshed.** It was only sent when it changed, so a camera that misses an iris command may stay wrong until the next change.
+- **Nothing is sent until a control is first used.** In the ATEM Mini Pro streaming capture, the first iris move at 301.8 s was accompanied by the settings of all 20 cameras, and the 5.2 second refresh began then. The first tally capture also held no camera control. This suggests the 2 M/E stays quiet until its camera controls are used.
+- **Iris is not refreshed.** It was sent when it changed, and once for every camera when camera control started, but was left out of the 5.2 second refresh. That means a camera that misses an iris command may stay wrong until the next change.
 
 ## Tally over HDMI (ATEM Mini Pro)
 
@@ -288,6 +292,41 @@ On 30 December 2026 the script ran a sequence with no input or camera numbers se
 
 See [Using the tools](#using-the-tools) for instructions.
 
+## ATEM Mini Pro streaming to the bridge
+
+Tested on 30 December 2026 by streaming the ATEM Mini Pro (192.168.0.28, firmware 10.3) through the relay to the bridge. The bridge's output and SDI REF IN were connected to the ATEM 2 M/E HD.
+
+```
+Video:  ATEM Mini Pro -> SRT -> Bridge -> ATEM 2 M/E HD
+Return: ATEM 2 M/E HD -> Bridge SDI REF IN -> SRT return -> ATEM Mini Pro
+```
+
+- **It uses SRT on port 1935**, unencrypted, in the same way as the Web Presenter. The bridge also offers RTMP.
+- **The bridge sends tally back to the Mini Pro.** It is the same 11-byte message, about 60 times a second, and followed the cuts made on the 2 M/E.
+- **The bridge also sends camera control back.** Iris moves for camera 1 on the 2 M/E arrived in the same format as for the Web Presenter. None appeared during the first part of the capture; it started only later, around the time the operator used the 2 M/E's camera controls.
+- **The camera does not follow the 2 M/E's tally.** The operator saw the camera's tally follow the ATEM Mini Pro instead, so the Mini Pro does not appear to pass the returned tally on to its cameras.
+- **The Mini Pro does not visibly ask for either signal.** The bridge sent its first tally message 0.1 ms after the SRT handshake finished, before the Mini Pro had sent any video. After the handshake, the Mini Pro sent only video, audio and routine SRT acknowledgements. The one place a request could be is the `0xBD01` feature list in its handshake. Whether the bridge would send tally to an encoder without that list has not been tested.
+- **The Mini Pro sends only video and audio**: H.264 on PID `0x101` and AAC on PID `0x100`, plus the usual PAT, PMT and SDT. Cutting its own inputs produced no extra data. The first 3 seconds of video were checked and held no embedded messages (SEI).
+- **No second connection was made** to the PC on TCP ports 80, 1935, 8120 or 9977. Traffic sent directly to the bridge would not have been seen.
+- **The Mini Pro's `Enable tally override` setting is unrelated.** The [ATEM Mini manual](https://documents.blackmagicdesign.com/UserManuals/ATEM_Mini_Manual.pdf) says it disables tally while a downstream key is on air. "Downstream" there means the graphics layer, not a downstream switcher. The operator tried it, and the camera's tally behaviour did not change.
+
+**Neither signal reached the camera.** The camera's iris also did not move when the operator used the 2 M/E's controls, although the capture shows the commands arriving at the Mini Pro. Whether the Mini Pro uses either signal for anything else is unknown.
+
+### The 0xBD01 extension looks like a feature list
+
+| Encoder | Encoder's flags | Bridge's reply |
+|---|---|---|
+| Web Presenter HD | `FA 18` (`0x18FA`) | `E2` |
+| ATEM Mini Pro | `72 08` (`0x0872`) | `62` |
+
+In both cases the reply equals the encoder's flags combined with `0xE2` (bitwise AND). This fits the bridge answering with the features both devices support. The replies differ only in bit `0x80`, and its meaning is unknown. It does not control tally or camera control, because both devices received both.
+
+### What the bridge advertises
+
+- An mDNS service, `_bmd_streaming._tcp`, containing its streaming address and quality settings.
+- `http://ATEM-Streaming-Bridge.local/remote-sources.xml`, listing both addresses: `rtmp://ATEM-Streaming-Bridge.local:1935/app` and `srt://ATEM-Streaming-Bridge.local:1935`.
+- Open TCP ports, from 1 to 20000: 80, 1935, 5357, 8120 and 9977. The purposes of 5357 and 8120 are unknown.
+
 ## Not the tally path
 
 - **Control port (TCP 9977):** the documented blocks do not include tally. Neither device sent updates on it during a 40-second check, but no ATEM was connected then.
@@ -298,16 +337,20 @@ See [Using the tools](#using-the-tools) for instructions.
 - **Recording on the camera:** the bridge forwards the ATEM Mini Pro's record trigger, but the camera had no storage, so whether it acts on it is unknown.
 - **White balance over HDMI:** not tried.
 - **Recording from the PC:** the script can send the same record commands as the bridge, but they have not been tried on a camera.
+- **Mini Pro streaming over RTMP, and recording while streaming:** not tested.
+- **Whether the bridge needs `0xBD01` from the encoder:** not tested. The earlier test only left it out of the bridge's side.
 - **Changing tally or camera control in transit:** not tested.
 - **Talkback:** not examined. The bridge's Talkback Channels setting was off.
 - **Other camera controls:** focus, zoom, and changes to white balance, shutter or colour wheels were not tried.
-- **Other settings:** only one video format, quality level and pair of firmware versions was tested. The message rate matches the frame rate here, but other frame rates were not checked.
+- **Other settings:** only one video format, frame rate and set of firmware versions was tested. The message rate matches the frame rate here, but other frame rates were not checked.
 
 ## Using the tools
 
 Both need only Python 3 (tested with 3.14.3), with no extra packages. Both listen on UDP port 1935, so run one at a time. They default to 192.168.0.18; use `--listen <PC address>` on any other PC.
 
 ### Pointing the Web Presenter at the PC
+
+An ATEM Mini Pro can be pointed at the relay in the same way, using the Live Stream settings in ATEM Software Control.
 
 1. Note the current platform, server, quality and key, then stop the stream.
 2. Set the platform to `Custom URL H.264` and the URL to `srt://<PC address>:1935`. Leave the passphrase empty.
@@ -329,7 +372,8 @@ python srt_tally_proxy.py report <file>.pcap
 - While relaying, type a label and press Enter at each change to mark the time. Type `quit` to stop.
 - `report` lists tally and camera control changes with any labels. Use `--limit <number>` to show more than 200.
 - For a bridge other than 192.168.0.32, also put `--bridge <address>` before `report`.
-- Captures also open in Wireshark. The outgoing video is cut to its headers to save space.
+- Captures also open in Wireshark. After the first 3 seconds, outgoing video is cut to its headers to save space.
+- `relay --tcp 80 1935` also relays and records TCP connections on the ports listed.
 - **Captures may contain the stream key, so keep them private.** They are saved to `captures` in this folder unless `relay --out <folder>` is used.
 
 ### bridge_standin.py: control a camera without a bridge
