@@ -28,8 +28,10 @@ def status(bridge):
     return m[1].decode() if m else 'unknown'
 
 
-def probe(a, flags, stream_id=True):
-    """Hold one connection open and return a dict of what came back."""
+def probe(a, flags, stream_id=True, video=None):
+    """Hold one connection open and return a dict of what came back.
+
+    video: optional list of (seconds, transport stream bytes) to send."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.connect((a.bridge, a.port))
     s.settimeout(1)
@@ -73,9 +75,14 @@ def probe(a, flags, stream_id=True):
             s.send(p)
     ses = Session(Out(), None, struct.unpack('>I', raw[24:28])[0], struct.unpack('>I', raw[8:12])[0], t0)
     rx, kinds, pids, states, cams, first = Ancillary(), collections.Counter(), collections.Counter(), [], set(), None
-    start, nxt, closed = time.time(), 0, False
+    start, nxt, closed, sent = time.time(), 0, False, 0
+    peer, video = raw[24:28], video or []
     s.settimeout(.005)
     while time.time() - start < a.seconds and not closed:
+        while sent < len(video) and time.time() - start >= video[sent][0]:
+            s.send(struct.pack('>III', (isn + sent) & 0x7fffffff, 0xe0000000 | (sent + 1) & 0x3ffffff,
+                               int((time.time() - t0) * 1e6)) + peer + video[sent][1])
+            sent += 1
         if time.time() >= nxt:
             nxt = time.time() + .01
             ses.ack()
@@ -87,6 +94,8 @@ def probe(a, flags, stream_id=True):
             break
         if len(p) < 16 or p[:2] == b'\x80\0':
             continue
+        if p[:2] == b'\x80\2':                   # answer the bridge's ACK
+            s.send(b'\x80\6\0\0' + p[4:8] + struct.pack('>I', int((time.time() - t0) * 1e6)) + peer)
         closed = not ses.receive(p)
         if p[0] & 128:
             continue
@@ -102,7 +111,7 @@ def probe(a, flags, stream_id=True):
     held = time.time() - start
     ses.control(5)
     s.close()
-    return dict(reply=reply, kinds=dict(kinds), pids=dict(pids), states=states, cams=sorted(cams), held=held, closed=closed)
+    return dict(reply=reply, kinds=dict(kinds), pids=dict(pids), states=states, cams=sorted(cams), held=held, closed=closed, sent=sent)
 
 
 def show(name, flags, r):

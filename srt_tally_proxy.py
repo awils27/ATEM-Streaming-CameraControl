@@ -154,10 +154,73 @@ def udp_socket(addr):
     return s
 
 
+def add_features(p, flags):
+    """Add a Blackmagic stream ID and 0xBD01 feature list to an encoder's SRT
+    handshake if it has none, as a Web Presenter or ATEM Mini would send."""
+    if len(p) < 64 or p[:2] != b'\x80\0' or p[36:40] != b'\xff' * 4:
+        return p
+    have, o = set(), 64
+    while o + 4 <= len(p):
+        et, n = struct.unpack('>HH', p[o:o + 4])
+        have.add(et)
+        o += 4 + 4 * n
+    ext = b''
+    if 5 not in have:
+        sid = b'#!::bmd_uuid=00000000-0000-4000-8000-000000000001,bmd_name=Relay'
+        sid = sid.ljust((len(sid) + 3) & ~3, b'\0')
+        ext += struct.pack('>HH', 5, len(sid) // 4) + b''.join(sid[i:i + 4][::-1] for i in range(0, len(sid), 4))
+    if 0xbd01 not in have:
+        ext += struct.pack('>HH', 0xbd01, 6) + b'BMOS' + struct.pack('<HHIIHHI', 1, 1, *flags, 2, 1, 1360)
+    return p[:22] + struct.pack('>H', struct.unpack('>H', p[22:24])[0] | 4) + p[24:] + ext
+
+
+def drop_features(p):
+    """Remove the 0xBD01 reply, which the encoder did not ask for."""
+    if len(p) < 64 or p[:2] != b'\x80\0' or p[36:40] != b'\xff' * 4:
+        return p
+    out, o = p[:64], 64
+    while o + 4 <= len(p):
+        et, n = struct.unpack('>HH', p[o:o + 4])
+        if et != 0xbd01:
+            out += p[o:o + 4 + 4 * n]
+        o += 4 + 4 * n
+    return out
+
+
+def fix_markers(p):
+    """Clear the MPEG-TS random access flag on packets that start a PES but hold
+    no H.264 SPS or keyframe. The Blackmagic Camera app sets it on every frame,
+    which locks up an ATEM Streaming Bridge."""
+    if len(p) < 204 or p[0] & 128:
+        return p
+    q = None
+    for i in range(16, len(p) - 187, 188):
+        x = p[i:i + 188]
+        if x[0] == 0x47 and x[1] & 0x40 and x[3] & 0x20 and x[4] and x[5] & 0x40:
+            if b'\0\0\1\xe0' in x and not any(n[:1] and n[0] & 31 in (5, 7) for n in x.split(b'\0\0\1')[2:]):
+                q = q or bytearray(p)
+                q[i + 5] &= 0xbf
+    return bytes(q) if q else p
+
+
+def set_latency(p, ms):
+    """Raise the latency in an SRT handshake request or response to at least ms."""
+    if len(p) < 64 or p[:2] != b'\x80\0' or p[36:40] != b'\xff' * 4:
+        return p
+    q, o = bytearray(p), 64
+    while o + 4 <= len(p):
+        et, n = struct.unpack('>HH', p[o:o + 4])
+        if et in (1, 2) and n >= 3:
+            rx, tx = struct.unpack('>HH', p[o + 12:o + 16])
+            q[o + 12:o + 16] = struct.pack('>HH', max(rx, ms), max(tx, ms))
+        o += 4 + 4 * n
+    return bytes(q)
+
+
 class VideoFilter:
     """Decide how much of each outgoing data packet to record.
 
-    Everything is kept for the first seconds. After that, packets holding only
+    Everything is kept for the first seconds of a connection. After that, packets holding only
     the busiest MPEG-TS PID (the video) are cut to their headers, so any other
     data sent alongside the video is still recorded in full.
     """
@@ -189,22 +252,26 @@ def tcp_relay(a, port, base):
     print(f'Watching TCP {port}', flush=True)
 
     def copy(src, dst, path):
-        total = 0
-        try:
-            while data := src.recv(65536):
-                if total < 1 << 20:
-                    with open(path, 'ab') as f:
+        total, end = 0, 'closed normally'
+        with open(path, 'wb') as f, open(path[:-4] + '.times.jsonl', 'w') as log:
+            try:
+                while data := src.recv(65536):
+                    t = time.time()
+                    if total < 200 << 20:
                         f.write(data)
-                total += len(data)
-                dst.sendall(data)
-        except OSError:
-            pass
+                    dst.sendall(data)           # blocks while the receiver is not reading
+                    log.write(json.dumps([round(t, 4), len(data), round(time.time() - t, 4)]) + '\n')
+                    f.flush()
+                    log.flush()
+                    total += len(data)
+            except OSError as e:
+                end = str(e)
         for s in (src, dst):
             try:
                 s.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        print(f'TCP {port}: {total} bytes, saved {os.path.basename(path)}', flush=True)
+        print(f'TCP {port}: {total} bytes, {end}, saved {os.path.basename(path)}', flush=True)
 
     def serve():
         n = 0
@@ -240,7 +307,11 @@ def relay(a):
 
     for port in a.tcp:
         tcp_relay(a, port, base)
-    filt = VideoFilter()
+    filt = {}              # client -> VideoFilter
+    refs = None
+    if a.simple_refs:
+        from simple_refs import SimpleRefs
+        refs = SimpleRefs()
     up, back = {}, {}      # client -> socket, socket -> client
     seen, count = {}, collections.Counter()
     start = last = time.time()
@@ -263,6 +334,7 @@ def relay(a):
                             up[client] = u = udp_socket((a.source, 0))
                             back[u] = client
                             seen[client] = t
+                            filt[client] = VideoFilter(a.full_seconds)
                             print(f'Encoder connected from {client[0]}:{client[1]}', flush=True)
                         out, dst = up[client], bridge
                         seen[client] = t
@@ -270,12 +342,20 @@ def relay(a):
                         if src != bridge:
                             continue
                         client, out, dst = back[s], front, back[s]
+                    if a.latency:
+                        data = set_latency(data, a.latency)
+                    if a.fix_markers and fwd:
+                        data = fix_markers(data)
+                    if refs and fwd:
+                        data = refs.packet(data)
+                    if a.add_features:
+                        data = add_features(data, a.add_features) if fwd else drop_features(data)
                     try:
                         out.sendto(data, dst)
                     except (BlockingIOError, ConnectionResetError):
                         count['send_failed'] += 1
                     video = fwd and data and not data[0] & 0x80
-                    cap.write(t, client if fwd else bridge, bridge if fwd else client, data, filt.snap(t, data) if video else None)
+                    cap.write(t, client if fwd else bridge, bridge if fwd else client, data, filt[client].snap(t, data) if video else None)
                     q = parse(data)
                     count[('>' if fwd else '<') + (q['kind'] if q else 'non-srt')] += 1
             while not lines.empty():
@@ -303,7 +383,7 @@ def relay(a):
         marks.close()
         for s in (front, *back):
             s.close()
-        print('PIDs to bridge:', {hex(k): v for k, v in filt.pids.items()})
+        print('PIDs to bridge:', {hex(k): v for k, v in sum((x.pids for x in filt.values()), collections.Counter()).items()})
         print('Stopped.', dict(count), '\nSaved', base + '.pcap', flush=True)
 
 
@@ -376,6 +456,12 @@ if __name__ == '__main__':
     r.add_argument('--out', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'captures'))
     r.add_argument('--seconds', type=float, default=0, help='stop automatically')
     r.add_argument('--tcp', type=int, nargs='*', default=[], metavar='PORT', help='also relay and record these TCP ports')
+    r.add_argument('--add-features', type=lambda x: int(x, 16), nargs=2, metavar='HEX',
+                   help='add a stream ID and these feature flags to encoders that send none, e.g. 0872 080d')
+    r.add_argument('--full-seconds', type=float, default=3, help='record whole video packets for this long per connection')
+    r.add_argument('--fix-markers', action='store_true', help='mark only real keyframes as start points (Blackmagic Camera app)')
+    r.add_argument('--simple-refs', action='store_true', help='remove long-term reference commands (Blackmagic Camera app)')
+    r.add_argument('--latency', type=int, default=0, metavar='MS', help='raise the SRT latency to at least this')
     r.set_defaults(fn=relay)
     r = sub.add_parser('report')
     r.add_argument('file')

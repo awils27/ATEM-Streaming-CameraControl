@@ -14,6 +14,8 @@ The ATEM Streaming Bridge reads tally and camera control from the SDI signal on 
 
 **The encoder has to ask for the return data.** The bridge sends tally only if the encoder's SRT handshake includes the right `0xBD01` feature flags.
 
+**The Blackmagic Camera app does not work directly over SRT** and can lock up the bridge. The causes and workarounds are in [BLACKMAGIC_CAMERA_APP.md](BLACKMAGIC_CAMERA_APP.md).
+
 ## Status
 
 | | ATEM 2 M/E HD over SDI | ATEM Mini Pro over HDMI | From a PC, no bridge |
