@@ -6,15 +6,19 @@ is discarded.
   python bridge_standin.py --pattern    loop a tally pattern on one input
   python bridge_standin.py --demo       tally, iris and gain on all cameras, twice
 
+  python bridge_standin.py --talkback [FILE.wav]
+                                        also send talkback audio
+
 Set the Web Presenter to "Custom URL H.264", srt://<this PC>:1935. Then type a
 camera number (1-20) or "all", and a command:
   1 program | 1 preview | 1 both | 1 off     tally
   1 iris 5.6                                 f-number, 1.0 to 64
   1 gain 6                                   dB, -12 to 36
   1 record | 1 stop                          recording on the camera
+  tone | play                                2 s test tone, or FILE.wav (--talkback)
 "all" ignores camera IDs. "off" clears all tally. "quit" stops.
 """
-import argparse, collections, math, os, queue, select, socket, struct, sys, threading, time
+import argparse, array, collections, math, os, queue, select, socket, struct, sys, threading, time, wave
 
 STATES = {'off': 0, 'program': 1, 'preview': 2, 'both': 3}
 PATTERN = [('off', 4), ('program', 4), ('preview', 4)] + [('off', .5), ('program', .5)] * 3
@@ -41,6 +45,44 @@ def tally_bytes(inputs):
         if n:
             d[1 + (n - 1) // 2] |= v << (4 if n % 2 == 0 else 0)
     return bytes(d)
+
+
+def ulaw(v):
+    """16-bit sample -> G.711 mu-law byte."""
+    sign, v = (0x80, -v) if v < 0 else (0, v)
+    v = min(v, 32635) + 132
+    e = v.bit_length() - 8
+    return ~(sign | e << 4 | v >> (e + 3) & 15) & 0xff
+
+
+def talkback_ts(audio, pts, cc, clock):
+    """One TS packet with 20 ms (160 bytes) of mu-law audio on PID 0x101."""
+    if clock:
+        af = b'\x10' + struct.pack('>IBB', pts >> 1 & 0xffffffff, (pts & 1) << 7 | 0x7e, 0) + b'\xff' * 2
+    else:
+        af = b'\0' + b'\xff' * 8
+    stamp = bytes([0x21 | pts >> 29 & 14, pts >> 22 & 255, pts >> 14 & 254 | 1, pts >> 7 & 255, pts << 1 & 254 | 1])
+    return bytes([0x47, 0x41, 1, 0x30 | cc, 9]) + af + bytes.fromhex('000001c000a8808005') + stamp + audio
+
+
+def load_wav(path):
+    """Read a 16-bit WAV as 8 kHz mono mu-law."""
+    with wave.open(path) as w:
+        if w.getsampwidth() != 2:
+            raise SystemExit('Talkback file must be a 16-bit WAV')
+        n, rate = w.getnchannels(), w.getframerate()
+        x = array.array('h', w.readframes(w.getnframes()))
+    x = [sum(x[i:i + n]) // n for i in range(0, len(x) - n + 1, n)]
+    step = rate / 8000                          # average each block to limit aliasing
+    out = []
+    for i in range(int(len(x) / step)):
+        part = x[int(i * step):max(int((i + 1) * step), int(i * step) + 1)]
+        out.append(ulaw(sum(part) // len(part)))
+    return bytes(out)
+
+
+def tone():
+    return bytes(ulaw(round(8000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(16000))
 
 
 def camera_command(camera, name, value=0):
@@ -261,6 +303,9 @@ def run(a):
     br, ctl, lines = Bridge(a.listen, a.port, not a.no_bmos), Controls(), queue.Queue()
     steps = DEMO if a.demo else [(f'{a.input} {x}', t) for x, t in PATTERN] if a.pattern else []
     threading.Thread(target=lambda: [lines.put(x.strip().lower()) for x in sys.stdin], daemon=True).start()
+    talk = a.talkback is not None
+    clip = load_wav(a.talkback) if a.talkback else b''
+    audio, pts, talk_cc, next_talk = b'', 0, 0, 0
     print(f'Waiting for an encoder at srt://{a.listen}:{a.port}', flush=True)
     start = time.time()
     current, step, step_end = None, -1, 0
@@ -274,6 +319,13 @@ def run(a):
                 text = lines.get()
                 if text == 'quit':
                     return
+                if text in ('tone', 'play'):
+                    if not talk or text == 'play' and not clip:
+                        print('Start with --talkback' + (' FILE.wav' if text == 'play' else ''), flush=True)
+                        continue
+                    audio = tone() if text == 'tone' else clip
+                    print(f'talkback {len(audio) / 8000:.1f} s', flush=True)
+                    continue
                 if text:
                     print(ctl.apply(text) or 'Try: 1 program | all preview | 1 iris 5.6 | all gain 6 | '
                           '1 record | 1 stop | off | quit', flush=True)
@@ -283,7 +335,8 @@ def run(a):
                 current, step, step_end = s, -1, 0
                 cc = psi_cc = frame = 0
                 last, next_ack, next_frame, next_stat = (0, 0), now, now, now + 1
-                next_refresh = now + 5
+                next_refresh, next_talk = now + 5, now
+                pts, talk_cc = 0, 0
             if now - s.seen > 5:
                 print('Encoder went silent', flush=True)
                 br.session = None
@@ -298,6 +351,11 @@ def run(a):
                 print(f'{now - start:7.2f} {text:14} {ctl.apply(text)}', flush=True)
                 if a.demo and step == len(steps) - 1:
                     print('DEMO FINISHED', flush=True)
+            if talk and now >= next_talk:
+                next_talk = max(next_talk + .02, now - .1)
+                chunk, audio = audio[:160].ljust(160, b'\xff'), audio[160:]
+                s.data(talkback_ts(chunk, pts, talk_cc, pts // 1800 % 3 == 0))
+                pts, talk_cc = (pts + 1800) & 0x1ffffffff, (talk_cc + 1) & 15
             if now >= next_refresh:
                 next_refresh = now + 5
                 ctl.pending += ctl.settings.values()
@@ -330,6 +388,7 @@ if __name__ == '__main__':
     ap.add_argument('--fps', type=float, default=60000 / 1001)
     ap.add_argument('--input', type=int, default=1, choices=range(1, 21), metavar='1-20', help='input used by --pattern')
     ap.add_argument('--pattern', action='store_true')
+    ap.add_argument('--talkback', nargs='?', const='', metavar='FILE.wav', help='send talkback; silent until "tone" or "play"')
     ap.add_argument('--demo', action='store_true')
     ap.add_argument('--no-bmos', action='store_true', help='leave the 0xBD01 extension out of the handshake reply')
     run(ap.parse_args())

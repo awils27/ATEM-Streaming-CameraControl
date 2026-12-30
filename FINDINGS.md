@@ -10,7 +10,9 @@ The ATEM Streaming Bridge reads tally and camera control from the SDI signal on 
 
 **Tally, iris and gain can be controlled without a bridge or ATEM.** A Web Presenter streaming to [bridge_standin.py](bridge_standin.py) on a PC accepted messages made by that script, and the camera responded to all three.
 
-**An ATEM Mini Pro streaming to the bridge also receives tally and camera control**, without asking for either in any way we could see, but it does not pass them on to its cameras.
+**An ATEM Mini Pro streaming to the bridge also receives tally and camera control**, but it does not pass them on to its cameras.
+
+**The encoder has to ask for the return data.** The bridge sends tally only if the encoder's SRT handshake includes the right `0xBD01` feature flags.
 
 ## Status
 
@@ -21,6 +23,7 @@ The ATEM Streaming Bridge reads tally and camera control from the SDI signal on 
 | Iris | Works | Works | Works |
 | Gain | Works | Works, bytes not captured | Works |
 | Record start and stop | Not available on this switcher | Sent, camera response unknown | Built, not tested on a camera |
+| Talkback | Sent by the bridge, not checked at the camera | Not tried | Built, not tested on a Web Presenter |
 
 ## Test setup
 
@@ -66,7 +69,7 @@ The five captures behind these findings are in the `captures` folder:
 
 - SRT over UDP port 1935. The Web Presenter opens the connection and the bridge replies on it.
 - SRT handshake version 5. The cipher field was 0 and every data packet in both directions was marked unencrypted.
-- Both devices include an undocumented handshake extension, type `0xBD01` (24 bytes from the Web Presenter, 16 bytes from the bridge). It looks like a feature list (see [The 0xBD01 extension looks like a feature list](#the-0xbd01-extension-looks-like-a-feature-list)), but **tally works without it** (see [Generating tally and camera control without a bridge](#generating-tally-and-camera-control-without-a-bridge)). The bridge's reply to the Web Presenter was the same in every capture:
+- Both devices include an undocumented handshake extension, type `0xBD01` (24 bytes from the Web Presenter, 16 bytes from the bridge). It is a feature list (see [The 0xBD01 extension is a feature list](#the-0xbd01-extension-is-a-feature-list)), and the encoder must send it to receive tally. The Web Presenter does not need the bridge's reply (see [Generating tally and camera control without a bridge](#generating-tally-and-camera-control-without-a-bridge)). The bridge's reply to the Web Presenter was the same in every capture:
 
 ```
 42 4D 4F 53  01 00 01 00  0D 00 00 00  E2 00 00 00     ("BMOS" ...)
@@ -268,7 +271,7 @@ A second Mini Pro capture was made while starting and stopping a recording and m
 
 In the first test, the Web Presenter streamed to the PC at about 20 Mb/s using `Custom URL H.264`. The script looped input 1 through off, program, preview and three quick program flashes. The operator confirmed the camera's tally light showed the same pattern.
 
-- **`0xBD01` is not required.** The test was repeated with the extension left out of the reply (`--no-bmos`), and both the video connection and the tally pattern still worked. By default the script replies with it, as a real bridge does.
+- **The Web Presenter does not need `0xBD01` from the receiver.** The test was repeated with the extension left out of the reply (`--no-bmos`), and both the video connection and the tally pattern still worked. This is different from the bridge, which does need it from the encoder. By default the script replies with it, as a real bridge does.
 - The PAT, PMT and SDT are copies of the bridge's.
 - The clock values in the tally packets never change on a real bridge, so the script uses the same fixed values.
 - It accepts one unencrypted connection at a time.
@@ -305,21 +308,55 @@ Return: ATEM 2 M/E HD -> Bridge SDI REF IN -> SRT return -> ATEM Mini Pro
 - **The bridge sends tally back to the Mini Pro.** It is the same 11-byte message, about 60 times a second, and followed the cuts made on the 2 M/E.
 - **The bridge also sends camera control back.** Iris moves for camera 1 on the 2 M/E arrived in the same format as for the Web Presenter. None appeared during the first part of the capture; it started only later, around the time the operator used the 2 M/E's camera controls.
 - **The camera does not follow the 2 M/E's tally.** The operator saw the camera's tally follow the ATEM Mini Pro instead, so the Mini Pro does not appear to pass the returned tally on to its cameras.
-- **The Mini Pro does not visibly ask for either signal.** The bridge sent its first tally message 0.1 ms after the SRT handshake finished, before the Mini Pro had sent any video. After the handshake, the Mini Pro sent only video, audio and routine SRT acknowledgements. The one place a request could be is the `0xBD01` feature list in its handshake. Whether the bridge would send tally to an encoder without that list has not been tested.
+- **The Mini Pro asks for the return data in its handshake**, using the `0xBD01` feature list described below. The bridge sent its first tally message 0.1 ms after the handshake finished, before the Mini Pro had sent any video. The Mini Pro sent no other request.
 - **The Mini Pro sends only video and audio**: H.264 on PID `0x101` and AAC on PID `0x100`, plus the usual PAT, PMT and SDT. Cutting its own inputs produced no extra data. The first 3 seconds of video were checked and held no embedded messages (SEI).
 - **No second connection was made** to the PC on TCP ports 80, 1935, 8120 or 9977. Traffic sent directly to the bridge would not have been seen.
 - **The Mini Pro's `Enable tally override` setting is unrelated.** The [ATEM Mini manual](https://documents.blackmagicdesign.com/UserManuals/ATEM_Mini_Manual.pdf) says it disables tally while a downstream key is on air. "Downstream" there means the graphics layer, not a downstream switcher. The operator tried it, and the camera's tally behaviour did not change.
 
 **Neither signal reached the camera.** The camera's iris also did not move when the operator used the 2 M/E's controls, although the capture shows the commands arriving at the Mini Pro. Whether the Mini Pro uses either signal for anything else is unknown.
 
-### The 0xBD01 extension looks like a feature list
+### The 0xBD01 extension is a feature list
 
-| Encoder | Encoder's flags | Bridge's reply |
-|---|---|---|
-| Web Presenter HD | `FA 18` (`0x18FA`) | `E2` |
-| ATEM Mini Pro | `72 08` (`0x0872`) | `62` |
+Tested on 30 December 2026 by connecting to the bridge with [bridge_probe.py](bridge_probe.py), a minimal encoder that sends no video, while trying different flags.
 
-In both cases the reply equals the encoder's flags combined with `0xE2` (bitwise AND). This fits the bridge answering with the features both devices support. The replies differ only in bit `0x80`, and its meaning is unknown. It does not control tally or camera control, because both devices received both.
+The extension holds the text `BMOS`, two markers showing which groups are present, and two groups of flags, all little-endian. The bridge answers with the flags it also supports. It **swaps the two groups** in its reply, and leaves out a group with no flags in common.
+
+| Device | First group sent | Second group sent | Bridge's reply (swapped) |
+|---|---|---|---|
+| Web Presenter HD | `0x18FA` | `0x280D` | `0x0D`, `0xE2` |
+| ATEM Mini Pro | `0x0872` | `0x080D` | `0x0D`, `0x62` |
+| Test: every flag from 0 to 15 | `0xFFFF` | `0xFFFF` | `0x0D`, `0xE2` |
+| Test: no extension, or no flags | none | none | No extension, **no tally** |
+
+- **First group:** the bridge recognises `02`, `20`, `40` and `80`. It sends the return stream only when `02`, `20` and `40` are **all** set. Every combination was tried, and any missing one of the three stopped it completely.
+- **`80` turns on talkback** and is not needed for tally (see [Talkback](#talkback)). The Web Presenter sets it and the Mini Pro does not, so the bridge does not send talkback to the Mini Pro.
+- **Second group:** the bridge recognises `01`, `04` and `08`. Tally works with none of them, but if `01` is set then `04` and `08` must be set too.
+- **Without the right flags the connection still opens**, but the bridge sends no tally, PAT, PMT or SDT.
+
+What the other flags stand for is unknown. The swapped order would fit one group meaning "what I can receive" and the other "what I can send", but that is a guess. The 2 M/E sent no camera control while the combinations were tried, so those results cover tally only. In a later run, camera control arrived with the Mini Pro's flags (`02`, `20` and `40`), so it does not need `80` either.
+
+To receive tally from the bridge, an encoder can send the Mini Pro's extension:
+
+```
+42 4D 4F 53  01 00 01 00  72 08 00 00  0D 08 00 00  02 00 01 00  AB 06 00 00
+```
+
+The last four bytes varied between connections, and their meaning is unknown.
+
+### Talkback
+
+Tested on 30 December 2026 with the bridge's Talkback Channels set to `1 & 2`. The bridge sent an extra stream on PID `0x101` only when the encoder set flag `80`. With Talkback Channels off, the same flag produced no extra stream.
+
+Changing Talkback Channels to `15 & 16` changed only the audio. The flags, bridge replies and stream format stayed the same, so the encoder is not told which channels are in use. The audio was silent because nothing was feeding those channels.
+
+| Property | Value |
+|---|---|
+| Container | PES stream ID `0xC0`, one message per TS packet, about 50 per second |
+| Audio data | 160 bytes per message |
+| Format | 8 kHz mono G.711 mu-law, 20 ms per message |
+| Listed in the PMT | No, so standard players may not find it |
+
+Unlike the tally packets, the talkback packets have real, increasing timestamps. With sound on the program output, 8 seconds were recorded and decoded to `captures/talkback-20261230.wav`. The result has the level and smoothness of real audio, with no packets lost. The operator listened to it and confirmed it was the program audio.
 
 ### What the bridge advertises
 
@@ -338,15 +375,15 @@ In both cases the reply equals the encoder's flags combined with `0xE2` (bitwise
 - **White balance over HDMI:** not tried.
 - **Recording from the PC:** the script can send the same record commands as the bridge, but they have not been tried on a camera.
 - **Mini Pro streaming over RTMP, and recording while streaming:** not tested.
-- **Whether the bridge needs `0xBD01` from the encoder:** not tested. The earlier test only left it out of the bridge's side.
+- **Meaning of the other `0xBD01` flags:** unknown.
 - **Changing tally or camera control in transit:** not tested.
-- **Talkback:** not examined. The bridge's Talkback Channels setting was off.
+- **Talkback:** sending talkback from the PC to a Web Presenter has not been tried.
 - **Other camera controls:** focus, zoom, and changes to white balance, shutter or colour wheels were not tried.
 - **Other settings:** only one video format, frame rate and set of firmware versions was tested. The message rate matches the frame rate here, but other frame rates were not checked.
 
 ## Using the tools
 
-Both need only Python 3 (tested with 3.14.3), with no extra packages. Both listen on UDP port 1935, so run one at a time. They default to 192.168.0.18; use `--listen <PC address>` on any other PC.
+All three scripts need only Python 3 (tested with 3.14.3), with no extra packages. The relay and the stand-in both listen on UDP port 1935, so run one at a time. They default to 192.168.0.18; use `--listen <PC address>` on any other PC.
 
 ### Pointing the Web Presenter at the PC
 
@@ -392,6 +429,7 @@ Type a camera number from 1 to 20, or `all`, followed by a command:
 | `1 iris 5.6` | Iris as an f-number, 1.0 to 64 |
 | `1 gain 6` | Gain in dB, -12 to 36 |
 | `1 record`, `1 stop` | Recording on the camera (untested) |
+| `tone`, `play` | Talkback: a 2 second test tone, or the WAV file (needs `--talkback`) |
 | `off` | Clear all tally |
 | `quit` | Stop |
 
@@ -399,10 +437,25 @@ Type a camera number from 1 to 20, or `all`, followed by a command:
 
 | Option | Effect |
 |---|---|
+| `--talkback [FILE.wav]` | Also send talkback, silent until `tone` or `play` is typed. Not yet tested on a Web Presenter |
 | `--demo` | Run the all-camera tally, iris and gain sequence twice |
 | `--pattern` | Loop a tally pattern on input 1, or on another with `--input <number>` |
 | `--no-bmos` | Leave out the `0xBD01` reply |
 | `--fps` | Tally messages per second (default 59.94) |
+
+### bridge_probe.py: test what a bridge sends back
+
+Connects to a real bridge as a minimal encoder and reports what comes back. The bridge must be idle, so take other encoders off air first.
+
+```
+python bridge_probe.py
+python bridge_probe.py --case 0872 080d
+python bridge_probe.py --case none
+```
+
+- With no options it compares seven standard sets of flags.
+- `--case` tries one set: the first and second groups in hex, or `none` to leave the extension out.
+- `--seconds` sets how long each connection is held (default 6).
 
 ## References
 
