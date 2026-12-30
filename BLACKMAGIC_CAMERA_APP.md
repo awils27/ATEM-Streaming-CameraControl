@@ -11,9 +11,10 @@ For how tally, camera control and talkback work with other encoders, see [FINDIN
 1. The app marks every frame as a point where decoding can start. This locks up the bridge until it is restarted. Correcting the marker fixes it.
 2. With the marker corrected, the bridge decodes the video but shows rainbow colours. The same video decodes without errors on a PC. Re-encoding it on the PC gives clean colours on the bridge.
 
+**The app works live with our [software bridge](software/README.md)**, which decodes the same stream correctly.
 **The app does not ask for tally, camera control or talkback**, so the bridge sends none. If a relay asks on the app's behalf, the bridge does send tally and camera control, and the phone receives them, but the app showed no reaction to tally or iris.
 
-**RTMP has not been investigated yet.** The user reports that it freezes after about 5 seconds and leaves the bridge needing a restart.
+**RTMP has not been investigated yet.** It is reported to freeze after about 5 seconds and leave the bridge needing a restart.
 
 ## Status
 
@@ -21,6 +22,7 @@ For how tally, camera control and talkback work with other encoders, see [FINDIN
 |---|---|
 | SRT direct to the bridge | Connects, never shows a picture, and the bridge needs a restart |
 | SRT with the marker corrected by the relay | Decodes without freezing, but with rainbow colours |
+| SRT into our [software bridge](software/README.md) | **Works live and plays smoothly**, with no re-encoding |
 | SRT re-encoded on the PC | **Clean**, in test clips and live from the phone |
 | Tally and camera control sent towards the phone | Yes, if the relay adds the feature list |
 | App reacts to tally | **No visible reaction** |
@@ -109,13 +111,21 @@ With the relay adding the Mini Pro's flags (`0872 080d`), the bridge sent about 
 | Tally | 15 cuts between preview and program, with program held for up to 4.8 seconds | No indication |
 | Iris (`0.2`) | 58 changes, aperture value 0.5 to 9.6 | No change |
 | Lift, the black level (`8.0`) | 88 changes, -2.0 to 2.0 | No change |
-| Gain (`1.13`) | No change was seen in the data, although the user moved a gain control | Not tested |
+| Gain (`1.13`) | No change was seen in the data, although a gain control was moved | Not tested |
 
 The SRT acknowledgements from the phone covered all of the return data, so it arrived. The likely explanation is that the app does not read return data over SRT, which fits with it never asking for any. The test used camera 1 for camera control, and the bridge's tally data does not say which input belongs to the phone.
 
 ## Workarounds
 
-Both need the phone to stream to the PC at `srt://192.168.0.18:1935` instead of to the bridge. Run one at a time, because both use port 1935.
+### Software bridge
+
+The simplest is to replace the bridge with our [software bridge](software/README.md), which decodes the app's stream as it is. It needs a DeckLink card for the SDI output. It is a reference implementation, not meant for use on air.
+
+```
+software/build/streaming_bridge --listen 192.168.0.18
+```
+
+The two below keep the real bridge. Both need the phone to stream to the PC at `srt://192.168.0.18:1935` instead of to the bridge. Run one at a time, because both use port 1935.
 
 ### Re-encode on the PC, for clean colours
 
@@ -123,7 +133,7 @@ Both need the phone to stream to the PC at `srt://192.168.0.18:1935` instead of 
 python phone_transcode.py
 ```
 
-[phone_transcode.py](phone_transcode.py) receives the phone's stream, re-encodes the video with FFmpeg and passes it to the bridge through the relay. It expects FFmpeg in the `FFMPEG` folder next to this project; use `--ffmpeg` for another location. The user confirmed a clean picture live from the phone.
+[phone_transcode.py](phone_transcode.py) receives the phone's stream, re-encodes the video with FFmpeg and passes it to the bridge through the relay. It expects FFmpeg in the `FFMPEG` folder next to this project; use `--ffmpeg` for another location. The picture was clean live from the phone.
 
 Tally and camera control cannot reach the phone this way, because FFmpeg does not pass return data back.
 

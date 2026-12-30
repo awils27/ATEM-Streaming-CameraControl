@@ -1,3 +1,5 @@
 *.pyc
 *.pcap
 *.wav
+/3rdParty
+/software/build/

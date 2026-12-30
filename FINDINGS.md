@@ -14,6 +14,8 @@ The ATEM Streaming Bridge reads tally and camera control from the SDI signal on 
 
 **The encoder has to ask for the return data.** The bridge sends tally only if the encoder's SRT handshake includes the right `0xBD01` feature flags.
 
+**Both ends can be replaced with software.** Our C++ [reference implementation](software/README.md) of the bridge and the Web Presenter each worked in place of the real one, with an ATEM controlling a real camera's tally, iris and gain.
+
 **The Blackmagic Camera app does not work directly over SRT** and can lock up the bridge. The causes and workarounds are in [BLACKMAGIC_CAMERA_APP.md](BLACKMAGIC_CAMERA_APP.md).
 
 ## Status
@@ -25,7 +27,7 @@ The ATEM Streaming Bridge reads tally and camera control from the SDI signal on 
 | Iris | Works | Works | Works |
 | Gain | Works | Works, bytes not captured | Works |
 | Record start and stop | Not available on this switcher | Sent, camera response unknown | Built, not tested on a camera |
-| Talkback | Sent by the bridge, not checked at the camera | Not tried | Built, not tested on a Web Presenter |
+| Talkback | Sent by the bridge, not checked at the camera | Not tried | Sent to a Web Presenter by the software bridge, not checked at the camera |
 
 ## Test setup
 
@@ -55,7 +57,7 @@ The PC could not see traffic between the two devices, so [srt_tally_proxy.py](sr
 
 The camera's tally light kept working through the relay, so the Web Presenter does not need its built-in "ATEM Streaming Bridge" platform selected to receive tally.
 
-The five captures behind these findings are in the `captures` folder:
+The captures behind these findings are in the `captures` folder:
 
 | File | Contents |
 |---|---|
@@ -379,11 +381,13 @@ Unlike the tally packets, the talkback packets have real, increasing timestamps.
 - **Mini Pro streaming over RTMP, and recording while streaming:** not tested.
 - **Meaning of the other `0xBD01` flags:** unknown.
 - **Changing tally or camera control in transit:** not tested.
-- **Talkback:** sending talkback from the PC to a Web Presenter has not been tried.
+- **Talkback at the camera:** the real and software bridges both send talkback to a Web Presenter, but nobody has listened to it at the camera. The Python stand-in's talkback has not been tried on a Web Presenter.
 - **Other camera controls:** focus, zoom, and changes to white balance, shutter or colour wheels were not tried.
 - **Other settings:** only one video format, frame rate and set of firmware versions was tested. The message rate matches the frame rate here, but other frame rates were not checked.
 
 ## Using the tools
+
+These cover the Python scripts. For the C++ programs, see [software/README.md](software/README.md).
 
 All three scripts need only Python 3 (tested with 3.14.3), with no extra packages. The relay and the stand-in both listen on UDP port 1935, so run one at a time. They default to 192.168.0.18; use `--listen <PC address>` on any other PC.
 
